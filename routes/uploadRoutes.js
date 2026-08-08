@@ -4,6 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { v4 as uuidv4 } from 'uuid';
+import rateLimit from 'express-rate-limit';
 import { 
   initiateMultipartUpload, 
   getPresignedPartUrl, 
@@ -18,12 +19,29 @@ const upload = multer({ limits: { fileSize: 100 * 1024 * 1024 } }); // 100MB chu
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const UPLOADS_DIR = path.join(__dirname, '../uploads');
+const UPLOADS_DIR = path.resolve(__dirname, '../uploads');
+
+// Specific Rate Limiters
+const initiateLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000, // 10 minutes
+  max: 30, // Max 30 room creations per IP per 10 min
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Upload initiation limit reached. Please wait before creating new share rooms.' },
+});
+
+const approveLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000, // 5 minutes
+  max: 50, // Max 50 download approvals per IP per 5 min
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Approval request limit reached. Please wait.' },
+});
 
 /**
  * 1. Initiate Multipart Upload for Single or Multiple Files & Create Room Code
  */
-router.post('/initiate', async (req, res) => {
+router.post('/initiate', initiateLimiter, async (req, res) => {
   try {
     const { uploaderName, files, fileName, fileSize, fileType, ttlMinutes } = req.body;
 
@@ -119,17 +137,27 @@ router.put('/local-part', express.raw({ type: '*/*', limit: '100mb' }), (req, re
       return res.status(400).json({ error: 'key and partNumber parameters are required.' });
     }
 
-    const fileDir = path.join(UPLOADS_DIR, key);
+    const safeKey = path.basename(String(key));
+    const fileDir = path.resolve(UPLOADS_DIR, safeKey);
+    if (!fileDir.startsWith(UPLOADS_DIR)) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+
     if (!fs.existsSync(fileDir)) {
       fs.mkdirSync(fileDir, { recursive: true });
     }
 
-    const partPath = path.join(fileDir, `part_${partNumber}`);
+    const safePartNum = parseInt(partNumber, 10);
+    if (isNaN(safePartNum) || safePartNum < 1) {
+      return res.status(400).json({ error: 'Invalid part number.' });
+    }
+
+    const partPath = path.join(fileDir, `part_${safePartNum}`);
     fs.writeFileSync(partPath, req.body);
 
-    const etag = `local_etag_${partNumber}_${Date.now()}`;
+    const etag = `local_etag_${safePartNum}_${Date.now()}`;
     res.setHeader('ETag', `"${etag}"`);
-    res.json({ ETag: `"${etag}"`, partNumber });
+    res.json({ ETag: `"${etag}"`, partNumber: safePartNum });
   } catch (err) {
     console.error('[Route Error /local-part]:', err);
     res.status(500).json({ error: err.message || 'Local part write failed.' });
@@ -209,7 +237,7 @@ router.get('/room/:code', (req, res) => {
 /**
  * 6. Generate Presigned Download URLs for Approved Receiver
  */
-router.post('/approve', async (req, res) => {
+router.post('/approve', approveLimiter, async (req, res) => {
   try {
     const { code } = req.body;
     const room = roomManager.getRoom(code);
@@ -251,13 +279,15 @@ router.post('/approve', async (req, res) => {
 router.get('/download/:fileKey', (req, res) => {
   const { fileKey } = req.params;
   const originalName = req.query.filename || 'downloaded_file';
-  const filePath = path.join(UPLOADS_DIR, fileKey);
 
-  if (!fs.existsSync(filePath)) {
+  const safeFileKey = path.basename(fileKey);
+  const filePath = path.resolve(UPLOADS_DIR, safeFileKey);
+
+  if (!filePath.startsWith(UPLOADS_DIR) || !fs.existsSync(filePath)) {
     return res.status(404).send('File not found or has expired.');
   }
 
-  res.download(filePath, originalName);
+  res.download(filePath, path.basename(String(originalName)));
 });
 
 export default router;

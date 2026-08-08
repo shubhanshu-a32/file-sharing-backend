@@ -21,38 +21,59 @@ const __dirname = path.dirname(__filename);
 const UPLOADS_DIR = path.join(__dirname, '../uploads');
 
 /**
- * 1. Initiate Multipart Upload & Create Room Code
+ * 1. Initiate Multipart Upload for Single or Multiple Files & Create Room Code
  */
 router.post('/initiate', async (req, res) => {
   try {
-    const { uploaderName, fileName, fileSize, fileType, ttlMinutes } = req.body;
+    const { uploaderName, files, fileName, fileSize, fileType, ttlMinutes } = req.body;
 
-    if (!uploaderName || !fileName || !fileSize) {
-      return res.status(400).json({ error: 'Uploader name, file name, and file size are required.' });
+    if (!uploaderName) {
+      return res.status(400).json({ error: 'Uploader name is required.' });
     }
 
-    const sanitizedFileName = path.basename(fileName).replace(/[^a-zA-Z0-9.-]/g, '_');
-    const storageKey = `${Date.now()}_${uuidv4().substring(0, 8)}_${sanitizedFileName}`;
+    let inputFiles = [];
+    if (Array.isArray(files) && files.length > 0) {
+      inputFiles = files;
+    } else if (fileName && fileSize) {
+      inputFiles = [{ fileName, fileSize, fileType }];
+    } else {
+      return res.status(400).json({ error: 'At least one file (fileName & fileSize) is required.' });
+    }
 
-    const uploadSession = await initiateMultipartUpload({
-      key: storageKey,
-      mimeType: fileType,
-    });
+    const processedFiles = [];
+
+    for (let i = 0; i < inputFiles.length; i++) {
+      const item = inputFiles[i];
+      const sanitizedFileName = path.basename(item.fileName).replace(/[^a-zA-Z0-9.-]/g, '_');
+      const storageKey = `${Date.now()}_${uuidv4().substring(0, 8)}_${i}_${sanitizedFileName}`;
+
+      const uploadSession = await initiateMultipartUpload({
+        key: storageKey,
+        mimeType: item.fileType,
+      });
+
+      processedFiles.push({
+        id: item.id || `file_${i}_${Date.now()}`,
+        fileName: item.fileName,
+        fileSize: item.fileSize,
+        fileType: item.fileType || 'application/octet-stream',
+        uploadId: uploadSession.uploadId,
+        storageKey,
+      });
+    }
 
     const room = roomManager.createRoom({
       uploaderName,
-      fileName,
-      fileSize,
-      fileType: fileType || 'application/octet-stream',
+      files: processedFiles,
       ttlMinutes: parseFloat(ttlMinutes) || 1.5,
-      uploadId: uploadSession.uploadId,
-      storageKey,
     });
 
     res.json({
       code: room.code,
-      uploadId: uploadSession.uploadId,
-      storageKey,
+      files: processedFiles,
+      // Backward compatibility fields
+      uploadId: processedFiles[0]?.uploadId,
+      storageKey: processedFiles[0]?.storageKey,
       ttlMinutes: room.ttlMinutes,
       expiresAt: room.expiresAt,
       storageMode: getStorageMode(),
@@ -116,21 +137,32 @@ router.put('/local-part', express.raw({ type: '*/*', limit: '100mb' }), (req, re
 });
 
 /**
- * 4. Complete Multipart Upload
+ * 4. Complete Multipart Upload (Supports single or multiple file completion)
  */
 router.post('/complete', async (req, res) => {
   try {
-    const { code, uploadId, storageKey, parts } = req.body;
+    const { code, fileCompletions, uploadId, storageKey, parts } = req.body;
 
-    if (!code || !uploadId || !storageKey || !parts) {
-      return res.status(400).json({ error: 'code, uploadId, storageKey, and parts are required.' });
+    if (!code) {
+      return res.status(400).json({ error: 'Room code is required.' });
     }
 
-    const result = await completeMultipartUpload({
-      key: storageKey,
-      uploadId,
-      parts,
-    });
+    let completions = [];
+    if (Array.isArray(fileCompletions) && fileCompletions.length > 0) {
+      completions = fileCompletions;
+    } else if (uploadId && storageKey && parts) {
+      completions = [{ uploadId, storageKey, parts }];
+    } else {
+      return res.status(400).json({ error: 'Valid file completions payload is required.' });
+    }
+
+    for (const item of completions) {
+      await completeMultipartUpload({
+        key: item.storageKey,
+        uploadId: item.uploadId,
+        parts: item.parts,
+      });
+    }
 
     const room = roomManager.markUploadComplete(code, req.app.get('io'));
 
@@ -163,6 +195,8 @@ router.get('/room/:code', (req, res) => {
   res.json({
     code: room.code,
     uploaderName: room.uploaderName,
+    files: room.files || [],
+    totalFileSize: room.totalFileSize || room.fileSize || 0,
     fileName: room.fileName,
     fileSize: room.fileSize,
     fileType: room.fileType,
@@ -173,7 +207,7 @@ router.get('/room/:code', (req, res) => {
 });
 
 /**
- * 6. Generate Presigned / Stream Download URL for Approved Receiver
+ * 6. Generate Presigned Download URLs for Approved Receiver
  */
 router.post('/approve', async (req, res) => {
   try {
@@ -184,12 +218,27 @@ router.post('/approve', async (req, res) => {
       return res.status(404).json({ error: 'Room expired or not found.' });
     }
 
-    const downloadUrl = await getDownloadUrl({
-      key: room.storageKey,
-      originalName: room.fileName,
-    });
+    const fileList = room.files || [{ storageKey: room.storageKey, fileName: room.fileName, fileSize: room.fileSize, fileType: room.fileType }];
+    const downloadUrls = [];
 
-    res.json({ downloadUrl });
+    for (const file of fileList) {
+      const url = await getDownloadUrl({
+        key: file.storageKey,
+        originalName: file.fileName,
+      });
+      downloadUrls.push({
+        id: file.id,
+        fileName: file.fileName,
+        fileSize: file.fileSize,
+        fileType: file.fileType,
+        downloadUrl: url,
+      });
+    }
+
+    res.json({
+      downloadUrls,
+      downloadUrl: downloadUrls[0]?.downloadUrl, // Single file fallback
+    });
   } catch (err) {
     console.error('[Route Error /approve]:', err);
     res.status(500).json({ error: err.message || 'Failed to generate download URL.' });

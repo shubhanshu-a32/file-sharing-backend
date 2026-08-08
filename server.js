@@ -72,17 +72,31 @@ io.on('connection', (socket) => {
     }
 
     try {
-      const downloadUrl = await getDownloadUrl({
-        key: room.storageKey,
-        originalName: room.fileName,
-      });
+      const fileList = room.files || [{ storageKey: room.storageKey, fileName: room.fileName, fileSize: room.fileSize, fileType: room.fileType }];
+      const downloadUrls = [];
 
-      console.log(`[Socket] Uploader approved download for room ${code}`);
+      for (const file of fileList) {
+        const url = await getDownloadUrl({
+          key: file.storageKey,
+          originalName: file.fileName,
+        });
+        downloadUrls.push({
+          id: file.id,
+          fileName: file.fileName,
+          fileSize: file.fileSize,
+          fileType: file.fileType,
+          downloadUrl: url,
+        });
+      }
+
+      console.log(`[Socket] Uploader approved download for room ${code} (${downloadUrls.length} files)`);
 
       // Broadcast download approval to receiver in room
       io.to(code).emit('download-approved', {
         code,
-        downloadUrl,
+        downloadUrls,
+        downloadUrl: downloadUrls[0]?.downloadUrl,
+        files: room.files,
         fileName: room.fileName,
         fileSize: room.fileSize,
         fileType: room.fileType,

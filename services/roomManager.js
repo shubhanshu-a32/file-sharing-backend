@@ -21,23 +21,51 @@ class RoomManager {
   }
 
   /**
-   * Creates a room session
+   * Creates a room session (supports single or multiple files)
    */
-  createRoom({ uploaderName, fileName, fileSize, fileType, ttlMinutes, uploadId, storageKey }) {
+  createRoom({ uploaderName, files, fileName, fileSize, fileType, ttlMinutes, uploadId, storageKey }) {
     const code = this.generate5DigitCode();
     const now = Date.now();
     const ttlMs = Math.max(1, Math.min(120, parseFloat(ttlMinutes) || 1.5)) * 60 * 1000;
     const expiresAt = now + ttlMs;
 
+    // Normalize to array of file objects
+    let fileList = [];
+    if (Array.isArray(files) && files.length > 0) {
+      fileList = files.map((f, idx) => ({
+        id: f.id || `file_${idx}_${Date.now()}`,
+        fileName: f.fileName,
+        fileSize: f.fileSize,
+        fileType: f.fileType || 'application/octet-stream',
+        uploadId: f.uploadId,
+        storageKey: f.storageKey,
+      }));
+    } else if (fileName) {
+      fileList = [{
+        id: `file_0_${Date.now()}`,
+        fileName,
+        fileSize,
+        fileType: fileType || 'application/octet-stream',
+        uploadId,
+        storageKey,
+      }];
+    }
+
+    const totalFileSize = fileList.reduce((sum, f) => sum + (f.fileSize || 0), 0);
+    const primaryFile = fileList[0] || {};
+
     const room = {
       code,
       uploaderName,
-      fileName,
-      fileSize,
-      fileType,
+      files: fileList,
+      totalFileSize,
+      // Backward compatibility fields for single-file UI
+      fileName: primaryFile.fileName || '',
+      fileSize: primaryFile.fileSize || 0,
+      fileType: primaryFile.fileType || 'application/octet-stream',
+      uploadId: primaryFile.uploadId || null,
+      storageKey: primaryFile.storageKey || null,
       ttlMinutes,
-      uploadId,
-      storageKey,
       createdAt: now,
       expiresAt,
       status: 'uploading',
@@ -84,7 +112,7 @@ class RoomManager {
 
     this.timers.set(code, timer);
 
-    console.log(`[Room ${code}] Upload completed. Room will expire in ${Math.round(timeRemainingMs / 1000)} seconds.`);
+    console.log(`[Room ${code}] Upload completed for ${room.files?.length || 1} file(s). Room will expire in ${Math.round(timeRemainingMs / 1000)} seconds.`);
     return room;
   }
 
@@ -109,13 +137,13 @@ class RoomManager {
   }
 
   /**
-   * Destroys room, cleans up file storage, and notifies sockets
+   * Destroys room, cleans up file storage for all files, and notifies sockets
    */
   async destroyRoom(code, reason = 'expired', io = null) {
     const room = this.rooms.get(code);
     if (!room) return;
 
-    console.log(`[Room ${code}] Destroying room. Reason: ${reason}`);
+    console.log(`[Room ${code}] Destroying room (${room.files?.length || 1} files). Reason: ${reason}`);
 
     // Clear expiration timer
     if (this.timers.has(code)) {
@@ -123,8 +151,14 @@ class RoomManager {
       this.timers.delete(code);
     }
 
-    // Delete stored file from S3 or Local disk
-    if (room.storageKey) {
+    // Delete stored files from S3 or Local disk
+    if (Array.isArray(room.files) && room.files.length > 0) {
+      for (const file of room.files) {
+        if (file.storageKey) {
+          await deleteStoredObject(file.storageKey);
+        }
+      }
+    } else if (room.storageKey) {
       await deleteStoredObject(room.storageKey);
     }
 

@@ -70,7 +70,7 @@ class RoomManager {
       expiresAt,
       status: 'uploading',
       uploaderSocketId: null,
-      receiver: null, // { name, socketId }
+      receivers: [], // Array<{ id, socketId, receiverName, requestedAt, approvalState, downloadUrls }>
     };
 
     this.rooms.set(code, room);
@@ -127,13 +127,75 @@ class RoomManager {
   }
 
   /**
-   * Associate receiver details with room
+   * Add or update a receiver in the room's receivers array
    */
   setReceiver(code, receiverName, socketId) {
     const room = this.rooms.get(code);
-    if (room) {
-      room.receiver = { name: receiverName, socketId };
+    if (!room) return [];
+
+    if (!Array.isArray(room.receivers)) {
+      room.receivers = [];
     }
+
+    const cleanName = String(receiverName || '').trim();
+    const existingIdx = room.receivers.findIndex(
+      (r) => (socketId && r.socketId === socketId) || (cleanName && r.receiverName.toLowerCase() === cleanName.toLowerCase())
+    );
+
+    const now = Date.now();
+    let updatedReceiver;
+
+    if (existingIdx >= 0) {
+      room.receivers[existingIdx] = {
+        ...room.receivers[existingIdx],
+        socketId: socketId || room.receivers[existingIdx].socketId,
+        receiverName: cleanName || room.receivers[existingIdx].receiverName,
+        requestedAt: now,
+        approvalState: 'pending', // Reset approval state so sender gets new request prompt
+        downloadUrls: null,
+      };
+      updatedReceiver = room.receivers[existingIdx];
+    } else {
+      updatedReceiver = {
+        id: socketId || `rec_${now}_${Math.floor(Math.random() * 1000)}`,
+        socketId,
+        receiverName: cleanName,
+        requestedAt: now,
+        approvalState: 'pending',
+        downloadUrls: null,
+      };
+      room.receivers.push(updatedReceiver);
+    }
+
+    return room.receivers;
+  }
+
+  /**
+   * Set approval state ('approved' | 'rejected') and optional downloadUrls for a specific receiver
+   */
+  setReceiverApprovalState(code, receiverId, approvalState, downloadUrls = null, receiverName = null) {
+    const room = this.rooms.get(code);
+    if (!room || !Array.isArray(room.receivers)) return { updatedReceiver: null, receivers: [] };
+
+    let targetReceiver = null;
+    const cleanTargetName = String(receiverName || receiverId || '').trim().toLowerCase();
+
+    room.receivers = room.receivers.map((rec) => {
+      const matchById = receiverId && (rec.id === receiverId || rec.socketId === receiverId);
+      const matchByName = cleanTargetName && rec.receiverName.toLowerCase() === cleanTargetName;
+
+      if (matchById || matchByName) {
+        targetReceiver = {
+          ...rec,
+          approvalState,
+          downloadUrls: downloadUrls || rec.downloadUrls,
+        };
+        return targetReceiver;
+      }
+      return rec;
+    });
+
+    return { updatedReceiver: targetReceiver, receivers: room.receivers };
   }
 
   /**

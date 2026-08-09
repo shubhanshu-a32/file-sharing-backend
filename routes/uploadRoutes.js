@@ -231,7 +231,31 @@ router.get('/room/:code', (req, res) => {
     status: room.status,
     ttlMinutes: room.ttlMinutes,
     expiresAt: room.expiresAt,
+    receivers: room.receivers || [],
+    // Backward compatibility
+    receiverInfo: room.receivers?.[0] ? { receiverName: room.receivers[0].receiverName, code: room.code } : null,
+    approvalState: room.receivers?.[0]?.approvalState || null,
+    downloadUrls: room.receivers?.[0]?.downloadUrls || null,
   });
+});
+
+/**
+ * 5b. Close Room & Delete S3 Files Immediately (Uploader manual close)
+ */
+router.post('/room/:code/close', async (req, res) => {
+  try {
+    const code = req.params.code;
+    const room = roomManager.getRoom(code);
+    if (!room) {
+      return res.json({ status: 'closed', message: 'Room already closed or expired.' });
+    }
+
+    await roomManager.destroyRoom(code, 'closed_by_uploader', req.app.get('io'));
+    res.json({ status: 'closed', message: 'Room closed and files deleted successfully.' });
+  } catch (err) {
+    console.error('[Route Error /room/close]:', err);
+    res.status(500).json({ error: err.message || 'Failed to close room.' });
+  }
 });
 
 /**
